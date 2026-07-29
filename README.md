@@ -12,6 +12,29 @@
 
 </h4>
 
+> **Derivative-work notice:** This repository builds on
+> [inclusionAI/dInfer](https://github.com/inclusionAI/dInfer) and references the
+> expert-offloading evaluation architecture from
+> [TIDE](https://github.com/ims-kdks/TIDE),
+> “Efficient and Lossless MoE Diffusion LLM Inference with I/O-aware Expert
+> Offload” ([arXiv:2605.20179](https://arxiv.org/abs/2605.20179)).
+> It adds reproducible LLaDA 2.0 Mini runs for expert caps 32/64/128, fixed
+> sample generation, metrics aggregation, HumanEval validation, and a
+> self-contained environment setup workflow. See [NOTICE](NOTICE).
+
+## Reproducible LLaDA 2.0 Mini cap evaluation
+
+The local workflow is collected under [`script/`](script/):
+
+```bash
+./script/setup_env.sh
+./script/run_caps.sh --limit 1
+./script/run_caps.sh --caps "32 64 128" --tasks "humaneval"
+```
+
+See [`script/README.md`](script/README.md) for dataset generation, multi-task
+runs, metric summaries, and HumanEval validation.
+
 ## Introduction
 dInfer is an efficient and extensible inference framework for dLLMs. As illustrated in the following architecture, it modularizes inference into four components:
 *model*, *diffusion iteration manager*, *decoder* and *KV-cache manager*. It provides well-designed APIs for

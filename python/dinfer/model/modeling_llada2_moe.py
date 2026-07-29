@@ -1,4 +1,5 @@
-# coding=utf-8
+# Code adapted from https://huggingface.co/inclusionAI/LLaDA2.0-mini
+#
 # Copyright 2025 Antgroup and The HuggingFace Inc. team. All rights reserved.
 #
 # This code is based on EleutherAI's GPT-NeoX library and the GPT-NeoX
@@ -17,79 +18,41 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PyTorch BailingMoE model."""
+"""PyTorch LLaDA2MoE model."""
 
 import math
-import warnings
-from typing import List, Optional, Tuple, Union, Literal
+import time
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-import tqdm
+from torch.nn import CrossEntropyLoss
 
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.modeling_attn_mask_utils import (
-    AttentionMaskConverter,
-    _prepare_4d_attention_mask,
-    _prepare_4d_causal_attention_mask,
     _prepare_4d_causal_attention_mask_for_sdpa,
 )
-from transformers.modeling_outputs import MoeModelOutputWithPast
+from transformers.modeling_outputs import (
+    MoeModelOutputWithPast,
+    MoeCausalLMOutputWithPast,
+)
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
-from transformers.modeling_utils import PreTrainedModel
-from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS, is_torch_greater_or_equal_than_1_13
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
+from transformers.processing_utils import Unpack
+from transformers.pytorch_utils import (
+    ALL_LAYERNORM_LAYERS,
+)
 from transformers.utils import (
+    TransformersKwargs,
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
-    is_flash_attn_2_available,
-    is_flash_attn_greater_or_equal_2_10,
     logging,
     replace_return_docstrings,
 )
-from transformers.utils.import_utils import is_torch_fx_available
 from .configuration_llada2_moe import LLaDA2MoeConfig
-from torch.nn.modules.normalization import RMSNorm
-import torch.distributed as dist
-from ..decoding.utils import KVCache
 from transformers.generation.utils import GenerationMixin
-from dataclasses import dataclass
-from transformers.utils import ModelOutput
-
-from pathlib import Path
-import json
-from safetensors.torch import load_file
-from functools import partial
-from vllm.model_executor.layers.fused_moe import FusedMoE
-import re
-from vllm.model_executor.models.utils import maybe_prefix
-from vllm.model_executor.layers.linear import (ColumnParallelLinear,
-                        ReplicatedLinear,
-                        QKVParallelLinear,
-                        RowParallelLinear)
-def torch_all_reduce(tensor):
-    torch.distributed.all_reduce(tensor)
-    return tensor
-import vllm.distributed as vllm_distributed
-vllm_distributed.tensor_model_parallel_all_reduce = torch_all_reduce
-
-from vllm.distributed import (divide, get_tensor_model_parallel_rank,
-                              get_tensor_model_parallel_world_size)
-
-
-if is_flash_attn_2_available():
-    from flash_attn import flash_attn_func, flash_attn_varlen_func
-    from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input  # noqa
-
-
-# This makes `_prepare_4d_causal_attention_mask` a leaf function in the FX graph.
-# It means that the function will not be traced through and simply appear as a node in the graph.
-if is_torch_fx_available():
-    if not is_torch_greater_or_equal_than_1_13:
-        import torch.fx
-
-    _prepare_4d_causal_attention_mask = torch.fx.wrap(_prepare_4d_causal_attention_mask)
 
 
 logger = logging.get_logger(__name__)
@@ -97,275 +60,17 @@ logger = logging.get_logger(__name__)
 _CONFIG_FOR_DOC = "LLaDA2MoeConfig"
 
 
-def roll_tensor(tensor, shifts=-1, dims=-1, fill_value=0):
-    """Roll the tensor input along the given dimension(s).
-    Inserted elements are set to be 0.0.
-    """
-    rolled_tensor = torch.roll(tensor, shifts=shifts, dims=dims)
-    rolled_tensor.select(dims, shifts).fill_(fill_value)
-    return rolled_tensor, rolled_tensor.sum()
-
-def replace_linear_class(
-    linear: nn.Linear, style: Literal["colwise", "rowwise", "qkv"],
-    quant_config, model_config
-) -> Union[ColumnParallelLinear, RowParallelLinear]:
-    """
-    Replace nn.Linear with one of vLLM's tensor parallel linear classes.
-
-    Args:
-        linear (nn.Linear): `nn.Linear` to be replaced.
-        style (str): Tensor parallel style of the new linear, e.g. "colwise".
-        quant_config (QuantConfig): Quantization config for the new linear.
-    Returns:
-        Union[ColumnParallelLinear, RowParallelLinear]: The new linear.
-    """
-
-    if not isinstance(style, str):
-        raise ValueError(
-            f"Unsupported parallel style type {type(style)}, expected str")
-
-    vllm_linear_cls = {
-        "colwise": ColumnParallelLinear,
-        "rowwise": RowParallelLinear,
-        "qkv": QKVParallelLinear
-    }.get(style, ReplicatedLinear)
-    if style != "qkv":
-        return vllm_linear_cls(
-            input_size=linear.in_features,
-            output_size=linear.out_features,
-            bias=linear.bias is not None,
-            quant_config=quant_config,
-            return_bias=False,
-        )
-    else:
-        return QKVParallelLinear(
-            hidden_size = model_config.hidden_size,
-            head_size=model_config.head_dim,
-            total_num_heads=model_config.num_attention_heads,
-            total_num_kv_heads=model_config.num_key_value_heads,
-            bias=linear.bias is not None,
-            quant_config=quant_config,
-            return_bias=False,
-        )     
-def _all_gather_cat(
-    tensor: torch.Tensor,
-    dim: int = 1,
-    group: Optional[dist.ProcessGroup] = None,
-    normal_len: int = 0,
-    last_len: int = 0,
-) -> torch.Tensor:
-    """
-    Gather tensors along `dim` from all ranks and concatenate them.
-    Only the last chunk may be shorter than `normal_len`; all others are exactly `normal_len`.
-
-    Args:
-        tensor: local tensor on current rank
-        dim: dimension along which to concatenate
-        normal_len: length of the first (world_size-1) ranks along `dim`
-        last_len: length of the last rank along `dim`
-
-    Returns:
-        Concatenated tensor of shape [total_len, ...] along `dim`
-    """
-    world_size = dist.get_world_size(group)
-    rank = dist.get_rank(group)
-    if world_size == 1:
-        return tensor
-
-    # 1. Move the concatenation dimension to 0 for easier all_gather
-    tensor = tensor.movedim(dim, 0)          # [L_local, ...]
-    L_local = tensor.size(0)
-
-    # 2. Compute global length across all ranks
-    total_len = normal_len * (world_size - 1) + last_len
-
-    # 3. Pre-allocate receive buffers (same shape for all ranks, sized for the largest chunk)
-    max_len = max(normal_len, last_len)
-    gather_list = [
-        torch.empty([max_len] + list(tensor.shape[1:]),
-                   dtype=tensor.dtype,
-                   device=tensor.device)
-        for _ in range(world_size)
-    ]
-
-    # 4. Copy local data into the corresponding buffer (only first L_local rows are valid)
-    gather_list[rank][:L_local] = tensor
-
-    # 5. All-gather (communicate only valid parts)
-    dist.all_gather(gather_list, gather_list[rank], group=group)
-
-    # 6. Trim padding and concatenate
-    gathered = torch.cat(gather_list, dim=0)[:total_len]
-
-    # 7. Move dimension back to original position
-    return gathered.movedim(0, dim)    
-
-class H2Embed:
-    def __init__(self, embedding: nn.Embedding, tau: float = 1.0):
-        """
-        W_e : token embedding weights [V, d]
-        tau : temperature; lower values yield sharper distributions
-        """
-        self.embedding = embedding
-        self.W_e = embedding.weight
-        self.tau = tau
-        self.sp_size = 1  # no sequence parallel by default
-
-    def __call__(
-        self,
-        x: torch.Tensor,
-        mask_index: Optional[torch.Tensor] = None,
-        logits: Optional[torch.Tensor] = None,
-        iter_cont_weight: float = 0.0
-    ) -> torch.Tensor:
-        """
-        Args:
-            x: [B, L] token ids
-            mask_index: [B, L] bool tensor, True where continuous embedding should be used
-            logits: [B, L, V] logits used to produce continuous embeddings
-            iter_cont_weight: blending weight between continuous and discrete embeddings
-
-        Returns:
-            Embedded representations [B, L, d]
-        """
-        rank = get_tensor_model_parallel_rank()
-        world_size = get_tensor_model_parallel_world_size()
-        seq_len = x.shape[1]
-
-        # If sequence parallel is enabled, each rank handles a slice of the sequence
-        if self.sp_size > 1:
-            normal_seq_len = (seq_len + self.sp_size - 1) // self.sp_size
-            last_seq_len = seq_len - normal_seq_len * (self.sp_size - 1)
-
-            part_start = normal_seq_len * rank
-            part_end = min(normal_seq_len * (rank + 1), seq_len)
-            x_part = x[:, part_start:part_end]
-
-            if mask_index is not None:
-                mask_part = mask_index[:, part_start:part_end]
-                logits_part = logits[:, part_start:part_end] if logits is not None else None
-            else:
-                mask_part = None
-                logits_part = None
-        else:
-            x_part = x
-            mask_part = mask_index
-            logits_part = logits
-
-        # Base discrete embedding
-        result_part = self.embedding(x_part)
-
-        # Replace selected positions with continuous embeddings
-        if mask_part is not None and logits_part is not None:
-            prob = torch.softmax(logits_part / self.tau, dim=-1)  # [B, L_part, V]
-            input_embeds_h = prob @ self.W_e  # [B, L_part, d]
-
-            # Blend continuous and discrete embeddings
-            result_part = torch.where(
-                mask_part.unsqueeze(-1),
-                iter_cont_weight * input_embeds_h + 1 * result_part,
-                result_part
-            )
-
-        # 4. Gather and concatenate sequence slices across ranks
-        if self.sp_size > 1:
-            out = _all_gather_cat(
-                result_part,
-                dim=1,
-                group=None,
-                normal_len=normal_seq_len,
-                last_len=last_seq_len
-            )
-        else:
-            out = result_part
-
-        return out
-
-
-@dataclass
-class MoEV2CausalLMOutputWithPast(ModelOutput):
-    """
-    Base class for causal language model (or autoregressive) outputs as well as Mixture of Expert's router hidden
-    states terms, to train a MoE model.
-
-    Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-            Language modeling loss (for next-token prediction).
-        logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-            Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-        past_key_values (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-            It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-            Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-            `past_key_values` input) to speed up sequential decoding.
-        hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True` is passed or when `config.output_hidden_states=True`):
-            Tuple of `torch.FloatTensor` (one for the output of the embeddings, if the model has an embedding layer, +
-            one for the output of each layer) of shape `(batch_size, sequence_length, hidden_size)`.
-
-            Hidden-states of the model at the output of each layer plus the optional initial embedding outputs.
-        attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
-            Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length,
-            sequence_length)`.
-
-            Attentions weights after the attention softmax, used to compute the weighted average in the self-attention
-            heads.
-        z_loss (`torch.FloatTensor`, *optional*, returned when `labels` is provided):
-            z_loss for the sparse modules.
-        aux_loss (`torch.FloatTensor`, *optional*, returned when `labels` is provided):
-            aux_loss for the sparse modules.
-        router_logits (`tuple(torch.FloatTensor)`, *optional*, returned when `output_router_logits=True` is passed or when `config.add_router_probs=True`):
-            Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, sequence_length, num_experts)`.
-
-            Router logits of the encoder model, useful to compute the auxiliary loss and the z_loss for the sparse
-            modules.
-    """
-
-    loss: Optional[torch.FloatTensor] = None
-    logits: Optional[torch.FloatTensor] = None
-    past_key_values: Optional[Cache] = None
-    hidden_states: Optional[tuple[torch.FloatTensor, ...]] = None
-    attentions: Optional[tuple[torch.FloatTensor, ...]] = None
-    z_loss: Optional[torch.FloatTensor] = None
-    aux_loss: Optional[torch.FloatTensor] = None
-    router_logits: Optional[tuple[torch.FloatTensor]] = None
-    mtp_loss: Optional[torch.FloatTensor] = None
-    mtp_logits: Optional[tuple[torch.FloatTensor, ...]] = None
-
-
-class MoeV2ModelOutputWithPast(MoeModelOutputWithPast):
-
-    def __init__(self, mtp_hidden_states=None, **kwargs):
-        super().__init__(**kwargs)
-        self.mtp_hidden_states = mtp_hidden_states
-
-
 def _get_unpad_data(attention_mask):
     seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
     indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
     max_seqlen_in_batch = seqlens_in_batch.max().item()
-    cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.torch.int32), (1, 0))
+    cu_seqlens = F.pad(
+        torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.torch.int32), (1, 0)
+    )
     return (
         indices,
         cu_seqlens,
         max_seqlen_in_batch,
-    )
-
-
-def _expand_mask(mask: torch.Tensor, dtype: torch.dtype, tgt_len: Optional[int] = None):
-    warnings.warn(
-        "Calling `transformers.models.LLaDA2Moe.modeling_LLaDA2Moe._prepare_4d_attention_mask` is deprecated and will be removed in v4.37. Use `transformers.modeling_attn_mask_utils._prepare_4d_attention_mask"
-    )
-    return _prepare_4d_attention_mask(mask=mask, dtype=dtype, tgt_len=tgt_len)
-
-
-def _make_causal_mask(
-    input_ids_shape: torch.Size, dtype: torch.dtype, device: torch.device, past_key_values_length: int = 0
-):
-    warnings.warn(
-        "Calling `transformers.models.LLaDA2Moe.modeling_LLaDA2Moe._make_causal_mask` is deprecated and will be removed in v4.37. Use `transformers.models.LLaDA2Moe.modeling_LLaDA2Moe.AttentionMaskConverter._make_causal_mask"
-    )
-    return AttentionMaskConverter._make_causal_mask(
-        input_ids_shape=input_ids_shape, dtype=dtype, device=device, past_key_values_length=past_key_values_length
     )
 
 
@@ -394,7 +99,9 @@ class LLaDA2MoeRotaryEmbedding(nn.Module):
         super().__init__()
         # BC: "rope_type" was originally "type"
         if hasattr(config, "rope_scaling") and config.rope_scaling is not None:
-            self.rope_type = config.rope_scaling.get("rope_type", config.rope_scaling.get("type"))
+            self.rope_type = config.rope_scaling.get(
+                "rope_type", config.rope_scaling.get("type")
+            )
         else:
             self.rope_type = "default"
         self.max_seq_len_cached = config.max_position_embeddings
@@ -410,12 +117,23 @@ class LLaDA2MoeRotaryEmbedding(nn.Module):
     @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
-        inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
+        inv_freq_expanded = (
+            self.inv_freq[None, :, None]
+            .float()
+            .expand(position_ids.shape[0], -1, 1)
+            .to(x.device)
+        )
         position_ids_expanded = position_ids[:, None, :].float()
 
-        device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
+        device_type = (
+            x.device.type
+            if isinstance(x.device.type, str) and x.device.type != "mps"
+            else "cpu"
+        )
         with torch.autocast(device_type=device_type, enabled=False):  # Force float32
-            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
+            freqs = (
+                inv_freq_expanded.float() @ position_ids_expanded.float()
+            ).transpose(1, 2)
             emb = torch.cat((freqs, freqs), dim=-1)
             cos = emb.cos() * self.attention_scaling
             sin = emb.sin() * self.attention_scaling
@@ -432,7 +150,7 @@ def rotate_half(x):
 
 
 # Copied from transformers.models.llama.modeling_llama.apply_rotary_pos_emb
-def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
+def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 
     Args:
@@ -440,6 +158,9 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
         k (`torch.Tensor`): The key tensor.
         cos (`torch.Tensor`): The cosine part of the rotary embedding.
         sin (`torch.Tensor`): The sine part of the rotary embedding.
+        position_ids (`torch.Tensor`):
+            The position indices of the tokens corresponding to the query and key tensors. For example, this can be
+            used to pass offsetted position ids when working with a KV-cache.
         unsqueeze_dim (`int`, *optional*, defaults to 1):
             The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
             sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
@@ -480,7 +201,7 @@ class LLaDA2MoeMLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
 
-    def forward(self, x):
+    def forward(self, x, refresh_experts: Optional[bool] = False):
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -499,7 +220,7 @@ class LLaDA2MoeGate(nn.Module):
         self.weight = nn.Parameter(torch.empty((self.num_experts, self.gating_dim)))
         self.routed_scaling_factor = config.routed_scaling_factor
 
-        self.register_buffer("expert_bias", torch.zeros((self.num_experts)))
+        self.register_buffer("expert_bias", torch.zeros(self.num_experts))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -513,7 +234,9 @@ class LLaDA2MoeGate(nn.Module):
     ):
         num_tokens, _ = scores.size()
         # Organize the experts into groups
-        group_scores = scores.view(num_tokens, self.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+        group_scores = (
+            scores.view(num_tokens, self.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+        )
         group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
         group_mask = torch.zeros_like(group_scores)
         group_mask.scatter_(1, group_idx, 1)
@@ -525,7 +248,7 @@ class LLaDA2MoeGate(nn.Module):
             .reshape(num_tokens, -1)
         )
 
-        masked_scores = scores.masked_fill(~score_mask.bool(), float('-inf'))
+        masked_scores = scores.masked_fill(~score_mask.bool(), float("-inf"))
         probs, top_indices = torch.topk(masked_scores, k=self.top_k, dim=-1)
 
         return probs, top_indices
@@ -533,7 +256,9 @@ class LLaDA2MoeGate(nn.Module):
     def forward(self, hidden_states):
         # compute gating score
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-        logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
+        logits = F.linear(
+            hidden_states.type(torch.float32), self.weight.type(torch.float32)
+        )
 
         scores = torch.sigmoid(logits.float()).type_as(logits)
 
@@ -542,95 +267,297 @@ class LLaDA2MoeGate(nn.Module):
 
         scores = torch.gather(scores, dim=1, index=topk_idx).type_as(logits)
 
-        topk_weight = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if self.top_k > 1 else scores
+        topk_weight = (
+            scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+            if self.top_k > 1
+            else scores
+        )
         topk_weight = topk_weight * self.routed_scaling_factor
 
         return topk_idx, topk_weight, logits
 
-    def get_logits(self, hidden_states):
-        hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-        logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
-        return logits
 
-    def routing(self, hidden_states, gating_output, topk, renormalize):
-        scores = torch.sigmoid(gating_output.float()).type_as(gating_output)
-
-        scores_for_routing = scores + self.expert_bias
-        _, topk_idx = self.group_limited_topk(scores_for_routing)
-
-        scores = torch.gather(scores, dim=1, index=topk_idx).type_as(gating_output)
-
-        topk_weight = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) if self.top_k > 1 else scores
-        topk_weight = topk_weight * self.routed_scaling_factor
-
-        return topk_weight, topk_idx
-
-def static_routing_function(gate, hidden_states, gating_output, topk, renormalize):
-    return gate.routing(hidden_states, gating_output, topk, renormalize)
 class LLaDA2MoeSparseMoeBlock(nn.Module):
-    """A tensor-parallel MoE implementation for Olmoe that shards each expert
-    across all ranks.
-
-    Each expert's weights are sharded across all ranks and a fused MoE
-    kernel is used for the forward pass, and finally we reduce the outputs
-    across ranks.
+    """
+    A mixed expert module containing shared experts.
     """
 
-    def __init__(self,
-                 config,
-                 prefix: str = ""):
+    def __init__(self, config: LLaDA2MoeConfig):
         super().__init__()
         self.config = config
-        self.hidden_size = config.hidden_size
-
-        self.num_experts = config.num_experts
-        self.top_k = config.num_experts_per_tok
-        self.norm_topk_prob = config.norm_topk_prob
-
-        # Gate always runs at half / full precision for now.
+        self.num_experts_per_tok = config.num_experts_per_tok
+        self._setup_experts()
         self.gate = LLaDA2MoeGate(config)
-        # print('config.num_shared_experts', config.num_shared_experts)
         if config.num_shared_experts is not None:
-            # print('config.num_shared_experts is not None!')
             self.shared_experts = LLaDA2MoeMLP(
-                config=config, intermediate_size=config.moe_intermediate_size * config.num_shared_experts
+                config=config,
+                intermediate_size=config.moe_intermediate_size
+                * config.num_shared_experts,
             )
-        # custom_routing = partial(custom_routing_function, gate=self.gate)
-        self.experts = FusedMoE(num_experts=self.num_experts,
-                                top_k=self.top_k,
-                                hidden_size=self.hidden_size,
-                                intermediate_size=config.moe_intermediate_size,
-                                reduce_results=True,
-                                quant_config=None,
-                                tp_size=None,
-                                custom_routing_function=partial(static_routing_function, self.gate),
-                                prefix=f"{prefix}.experts")
-        # This is a hack. expert_map in FusedMoE isn't moved to GPU by default.
-        # We have to register it explicitly so that it can be moved to GPU with FusedMoE
-        expert_map = self.experts.expert_map
-        del self.experts.expert_map
-        self.experts.register_buffer('expert_map', expert_map)
+        self.gpu_expert_budget = self.config.num_experts
+        self.expert_devices: tuple[torch.device, ...] = (torch.device("cuda"),)
+        self.expert_device_capacities: dict[torch.device, int] = {}
+        self.resident_gpu_experts: set[int] = set()
+        self.collect_stats = False
+        self.reset_stats()
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # print("    mlp", "input", hidden_states.flatten()[:10].cpu())
-        res = self.shared_experts(hidden_states)
-        # print("    mlp", "initial identity", identity.flatten()[:10].cpu())
+    def _setup_experts(self):
+        self.experts = nn.ModuleList(
+            [
+                LLaDA2MoeMLP(
+                    config=self.config,
+                    intermediate_size=self.config.moe_intermediate_size,
+                )
+                for _ in range(self.config.num_experts)
+            ]
+        )
+
+    def get_expert_device(self, idx: int) -> torch.device:
+        return next(self.experts[idx].parameters()).device
+
+    def refresh_resident_gpu_experts(self) -> None:
+        self.resident_gpu_experts = {
+            idx
+            for idx in range(self.config.num_experts)
+            if self.get_expert_device(idx).type == "cuda"
+        }
+
+    @torch.no_grad()
+    def enable_offload(
+        self,
+        gpu_expert_budget: int,
+        expert_devices: tuple[torch.device, ...] = (torch.device("cuda"),),
+        expert_device_capacities: tuple[int, ...] | None = None,
+        collect_stats: bool = False,
+    ) -> None:
+        self.gpu_expert_budget = min(gpu_expert_budget, self.config.num_experts)
+        self.expert_devices = expert_devices
+        if expert_device_capacities is None:
+            expert_device_capacities = (self.gpu_expert_budget,) * len(expert_devices)
+        self.expert_device_capacities = dict(zip(expert_devices, expert_device_capacities))
+        self.collect_stats = collect_stats
+        self.reset_stats()
+        device_slots = [
+            device
+            for device in self.expert_devices
+            for _ in range(self.expert_device_capacities[device])
+        ]
+        for idx, expert in enumerate(self.experts):
+            if idx < self.gpu_expert_budget:
+                expert.to(device_slots[idx])
+            else:
+                expert.to("cpu")
+        self.refresh_resident_gpu_experts()
+
+    @torch.no_grad()
+    def update_expert_placement(self, target_order: list[int]) -> None:
+        # # Verify current number of experts on GPU
+        # experts_device_count = [idx for idx in range(self.config.num_experts) if self.get_expert_device(idx).type == "cuda"]
+        # print(f"Current GPU experts: {len(experts_device_count)}")
+        
+        target_set = set(target_order)
+        to_promote = [idx for idx in target_order if idx not in self.resident_gpu_experts]
+        can_demote = [idx for idx in self.resident_gpu_experts if idx not in target_set]
+        
+        # Cap the number of demotions to the number of promotions to avoid unnecessary data transfer when the target set is very different from the current set
+        to_demote = can_demote[:len(to_promote)]
+        target_set.update(can_demote[len(to_promote):])
+
+        start = time.perf_counter()
+        for idx in to_demote:
+            self.experts[idx].to("cpu")
+        device_counts = {
+            device: sum(
+                self.get_expert_device(idx) == device
+                for idx in self.resident_gpu_experts
+                if idx not in to_demote
+            )
+            for device in self.expert_devices
+        }
+        for idx in to_promote:
+            available_devices = [
+                device for device in self.expert_devices
+                if device_counts[device] < self.expert_device_capacities[device]
+            ]
+            if not available_devices:
+                raise RuntimeError("No CUDA expert slot is available during expert promotion")
+            target_device = min(
+                available_devices,
+                key=lambda device: device_counts[device] / self.expert_device_capacities[device],
+            )
+            self.experts[idx].to(target_device)
+            device_counts[target_device] += 1
+        elapsed_s = time.perf_counter() - start
+
+        self.resident_gpu_experts = target_set
+        if self.collect_stats:
+            self.offload_stats["experts_move_time"] += elapsed_s
+            self.offload_stats["promotions"] += len(to_promote)
+            self.offload_stats["demotions"] += len(to_demote)
+
+    def reset_stats(self) -> None:
+        self.offload_stats = {
+            "cpu_tokens": 0,
+            "gpu_tokens": 0,
+            "cpu_calls": 0,
+            "gpu_calls": 0,
+            "cpu_compute_time": 0,
+            "gpu_compute_time": 0,
+            "cpu_tokens_move_time": 0,
+            "gpu_tokens_move_time": 0,
+            "experts_move_time": 0,
+            "promotions": 0,
+            "demotions": 0,
+        }
+
+    def forward(self, hidden_states, refresh_experts: Optional[bool] = False):
+        identity = hidden_states
         bsz, seq_len, h = hidden_states.shape
-        hidden_states_flat = hidden_states.view(-1, h)
-        router_logits = self.gate.get_logits(hidden_states_flat)
-        # print("    mlp", "router_logits", router_logits.flatten()[:10].cpu())
-        y = self.experts.forward_impl(hidden_states=hidden_states_flat,
-                                           router_logits=router_logits)
-        y = y.view(bsz, seq_len, h)
-        # y = hidden_states
-
-        # print("    mlp", "after experts", y.flatten()[:10].cpu())
+        topk_idx, topk_weight, router_logits = self.gate(hidden_states)
+        hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        flat_topk_idx = topk_idx.view(-1)
+        if self.training:
+            hidden_states = hidden_states.repeat_interleave(
+                self.num_experts_per_tok, dim=0
+            )
+            y = torch.empty_like(hidden_states)
+            for i, expert in enumerate(self.experts):
+                y[flat_topk_idx == i] = expert(hidden_states[flat_topk_idx == i])
+            y = (y.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)).sum(dim=1)
+            y = y.to(hidden_states.dtype).view(bsz, seq_len, h)
+        else:
+            if refresh_experts:
+                y = self.moe_infer_with_expert_refresh(hidden_states, topk_idx, topk_weight).view(
+                    bsz, seq_len, h
+                )
+            else:
+                y = self.moe_infer(hidden_states, topk_idx, topk_weight).view(
+                    bsz, seq_len, h
+                )
         if self.config.num_shared_experts is not None:
-            # print('config.num_shared_experts is not None!')
-            # print("    mlp", "shared_experts identity", identity.flatten()[:10].cpu())
-            y = y + res
-            # print("    mlp", "after shared_experts", y.flatten()[:10].cpu())
-        return y
+            y = y + self.shared_experts(identity)
+        return y, (
+            router_logits.view(bsz, seq_len, -1),
+            topk_idx.view(bsz, seq_len, -1),
+        )
+
+    @torch.no_grad()
+    def moe_infer(self, x, topk_ids, topk_weight):
+        cnts = topk_ids.new_zeros((topk_ids.shape[0], len(self.experts)))
+        cnts.scatter_(1, topk_ids, 1)
+        tokens_per_expert = cnts.sum(dim=0).tolist()
+        idxs = topk_ids.view(-1).argsort()
+        sorted_tokens = x[idxs // topk_ids.shape[1]]
+        outputs = sorted_tokens.new_empty(sorted_tokens.shape)
+        start_idx = 0
+        for i, num_tokens in enumerate(tokens_per_expert):
+            if num_tokens == 0:
+                continue
+            end_idx = start_idx + num_tokens
+            expert = self.experts[i]
+            tokens_for_this_expert = sorted_tokens[start_idx:end_idx]
+            expert_device = self.get_expert_device(i)
+            tokens_move_time = 0
+            if expert_device != tokens_for_this_expert.device:
+                start = time.perf_counter()
+                tokens_for_this_expert = tokens_for_this_expert.to(expert_device)
+                tokens_move_time = time.perf_counter() - start
+            start = time.perf_counter()
+            expert_out = expert(tokens_for_this_expert)
+            compute_time = time.perf_counter() - start
+            if expert_out.device != x.device:
+                start = time.perf_counter()
+                expert_out = expert_out.to(x.device)
+                tokens_move_time = time.perf_counter() - start + tokens_move_time
+            outputs[start_idx:end_idx] = expert_out
+            if self.collect_stats:
+                if expert_device.type == "cpu":
+                    self.offload_stats["cpu_tokens"] += num_tokens
+                    self.offload_stats["cpu_calls"] += 1
+                    self.offload_stats["cpu_compute_time"] += compute_time
+                    self.offload_stats["cpu_tokens_move_time"] += tokens_move_time
+                else:
+                    self.offload_stats["gpu_tokens"] += num_tokens
+                    self.offload_stats["gpu_calls"] += 1
+                    self.offload_stats["gpu_compute_time"] += compute_time
+                    self.offload_stats["gpu_tokens_move_time"] += tokens_move_time
+            start_idx = end_idx
+
+        new_x = torch.empty_like(outputs)
+        new_x[idxs] = outputs
+        final_out = (
+            new_x.view(*topk_ids.shape, -1)
+            .type(topk_weight.dtype)
+            .mul_(topk_weight.unsqueeze(dim=-1))
+            .sum(dim=1)
+            .type(new_x.dtype)
+        )
+        return final_out
+
+    @torch.no_grad()
+    def moe_infer_with_expert_refresh(self, x, topk_ids, topk_weight):
+        """
+        This path is used only when refresh_experts is set to True.
+        Based on the input, decide what experts should be moved to (or stay on) the GPU, and what experts should be moved to (or stay on) CPU.
+        Be respectful to the gpu_expert_budget.
+        """
+        num_experts = len(self.experts)
+        flat_topk_ids = topk_ids.view(-1)
+        expert_token_counts = torch.bincount(flat_topk_ids, minlength=num_experts)
+
+        top_counts, top_indices = torch.topk(expert_token_counts, k=self.gpu_expert_budget)
+        target_gpu_experts = top_indices[top_counts > 0].tolist()
+        self.update_expert_placement(target_gpu_experts)
+
+        tokens_per_expert = expert_token_counts.tolist()
+        idxs = flat_topk_ids.argsort()
+        sorted_tokens = x[idxs // topk_ids.shape[1]]
+        outputs = sorted_tokens.new_empty(sorted_tokens.shape)
+        start_idx = 0
+        for i, num_tokens in enumerate(tokens_per_expert):
+            if num_tokens == 0:
+                continue
+            end_idx = start_idx + num_tokens
+            expert = self.experts[i]
+            tokens_for_this_expert = sorted_tokens[start_idx:end_idx]
+            expert_device = self.get_expert_device(i)
+            tokens_move_time = 0
+            if expert_device != tokens_for_this_expert.device:
+                start = time.perf_counter()
+                tokens_for_this_expert = tokens_for_this_expert.to(expert_device)
+                tokens_move_time = time.perf_counter() - start
+            start = time.perf_counter()
+            expert_out = expert(tokens_for_this_expert)
+            compute_time = time.perf_counter() - start
+            if expert_out.device != x.device:
+                start = time.perf_counter()
+                expert_out = expert_out.to(x.device)
+                tokens_move_time = time.perf_counter() - start + tokens_move_time
+            outputs[start_idx:end_idx] = expert_out
+            if self.collect_stats:
+                if expert_device.type == "cpu":
+                    self.offload_stats["cpu_tokens"] += num_tokens
+                    self.offload_stats["cpu_calls"] += 1
+                    self.offload_stats["cpu_compute_time"] += compute_time
+                    self.offload_stats["cpu_tokens_move_time"] += tokens_move_time
+                else:
+                    self.offload_stats["gpu_tokens"] += num_tokens
+                    self.offload_stats["gpu_calls"] += 1
+                    self.offload_stats["gpu_compute_time"] += compute_time
+                    self.offload_stats["gpu_tokens_move_time"] += tokens_move_time
+            start_idx = end_idx
+
+        new_x = torch.empty_like(outputs)
+        new_x[idxs] = outputs
+        final_out = (
+            new_x.view(*topk_ids.shape, -1)
+            .type(topk_weight.dtype)
+            .mul_(topk_weight.unsqueeze(dim=-1))
+            .sum(dim=1)
+            .type(new_x.dtype)
+        )
+        return final_out
+
 
 # Copied from transformers.models.llama.modeling_llama.repeat_kv
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -641,8 +568,40 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+    hidden_states = hidden_states[:, :, None, :, :].expand(
+        batch, num_key_value_heads, n_rep, slen, head_dim
+    )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+
+
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs: Unpack[TransformersKwargs],
+):
+    key_states = repeat_kv(key, module.num_key_value_groups)
+    value_states = repeat_kv(value, module.num_key_value_groups)
+    
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask[:, :, :, : key_states.shape[-2]]
+
+    # upcast attention to fp32
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
+        query.dtype
+    )
+    attn_weights = nn.functional.dropout(
+        attn_weights, p=dropout, training=module.training
+    )
+    attn_output = torch.matmul(attn_weights, value_states)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
 
 
 # Copied from transformers.models.llama.modeling_llama.LlamaAttention with Llama->LLaDA2Moe
@@ -659,19 +618,22 @@ class LLaDA2MoeAttention(nn.Module):
                 "to errors during the forward call, if caching is used. Please make sure to provide a `layer_idx` "
                 "when creating this class."
             )
-
         self.attention_dropout = config.attention_dropout
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.head_dim = config.head_dim or self.hidden_size // self.num_heads
-        partial_rotary_factor = config.partial_rotary_factor if hasattr(config, "partial_rotary_factor") else 1.0
+        partial_rotary_factor = (
+            config.partial_rotary_factor
+            if hasattr(config, "partial_rotary_factor")
+            else 1.0
+        )
         self.rope_dim = int(self.head_dim * partial_rotary_factor)
         self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.max_position_embeddings = config.max_position_embeddings
         self.rope_theta = config.rope_theta
+        self.scaling = self.head_dim**-0.5
         self.is_causal = False
-        self.tp_size = 1
 
         self.query_key_value = nn.Linear(
             self.hidden_size,
@@ -679,13 +641,24 @@ class LLaDA2MoeAttention(nn.Module):
             bias=config.use_qkv_bias,
         )
 
-        # if self.config.use_qk_norm:
-        self.query_layernorm = LLaDA2MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.key_layernorm = LLaDA2MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.dense = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=config.use_bias)
+        if self.config.use_qk_norm:
+            self.query_layernorm = LLaDA2MoeRMSNorm(
+                self.head_dim, eps=config.rms_norm_eps
+            )
+            self.key_layernorm = LLaDA2MoeRMSNorm(
+                self.head_dim, eps=config.rms_norm_eps
+            )
+        self.dense = nn.Linear(
+            self.num_heads * self.head_dim, self.hidden_size, bias=config.use_bias
+        )
+        self.sliding_window = getattr(config, "sliding_window", None)
 
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
-        return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+        return (
+            tensor.view(bsz, seq_len, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+            .contiguous()
+        )
 
     def forward(
         self,
@@ -695,14 +668,19 @@ class LLaDA2MoeAttention(nn.Module):
         past_key_value: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
+        position_embeddings: Optional[
+            tuple[torch.Tensor, torch.Tensor]
+        ] = None,  # necessary, but kept here for BC
         **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[Cache]]:
+        input_shape = hidden_states.shape[:-1]
 
         bsz, q_len, _ = hidden_states.size()
 
         qkv = self.query_key_value(hidden_states)
-        qkv = qkv.view(bsz, q_len, self.num_heads + 2 * self.num_key_value_heads, self.head_dim)
+        qkv = qkv.view(
+            bsz, q_len, self.num_heads + 2 * self.num_key_value_heads, self.head_dim
+        )
 
         query_states, key_states, value_states = qkv.split(
             [self.num_heads, self.num_key_value_heads, self.num_key_value_heads], dim=-2
@@ -711,12 +689,14 @@ class LLaDA2MoeAttention(nn.Module):
         key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
 
-        # if self.config.use_qk_norm:
-        query_states = self.query_layernorm(query_states)
-        key_states = self.key_layernorm(key_states)
+        if self.config.use_qk_norm:
+            query_states = self.query_layernorm(query_states)
+            key_states = self.key_layernorm(key_states)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        query_states, key_states = apply_rotary_pos_emb(
+            query_states, key_states, cos, sin
+        )
 
         if past_key_value is not None:
             if self.layer_idx is None:
@@ -726,480 +706,73 @@ class LLaDA2MoeAttention(nn.Module):
                     "with a layer index."
                 )
             cache_kwargs = {"sin": sin, "cos": cos}
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
-        key_states = repeat_kv(key_states, self.num_key_value_groups)
-        value_states = repeat_kv(value_states, self.num_key_value_groups)
-
-        attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
-
-        kv_seq_len = key_states.shape[-2]
-        if attn_weights.size() != (bsz, self.num_heads, q_len, kv_seq_len):
-            raise ValueError(
-                f"Attention weights should be of size {(bsz, self.num_heads, q_len, kv_seq_len)}, but is"
-                f" {attn_weights.size()}"
+            key_states, value_states = past_key_value.update(
+                key_states, value_states, self.layer_idx, cache_kwargs
             )
 
-        if attention_mask is not None:
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
-                raise ValueError(
-                    f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
-                )
-            attn_weights = attn_weights + attention_mask
+        attention_interface: Callable = eager_attention_forward
+        if self.config._attn_implementation != "eager":
+            attention_interface = ALL_ATTENTION_FUNCTIONS[
+                self.config._attn_implementation
+            ]
 
-        # upcast attention to fp32
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
-        attn_output = torch.matmul(attn_weights, value_states)
-
-        if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
-            raise ValueError(
-                f"`attn_output` should be of size {(bsz, self.num_heads, q_len, self.head_dim)}, but is"
-                f" {attn_output.size()}"
-            )
-
-        attn_output = attn_output.transpose(1, 2).contiguous()
-
-        attn_output = attn_output.reshape(bsz, q_len, -1)
-
-        attn_output = self.dense(attn_output)
-
-        if not output_attentions:
-            attn_weights = None
-
-        return attn_output, attn_weights, past_key_value
-
-
-# Copied from transformers.models.llama.modeling_llama.LlamaFlashAttention2 with Llama->LLaDA2Moe
-class LLaDA2MoeFlashAttention2(LLaDA2MoeAttention):
-    """
-    LLaDA2Moe flash attention module. This module inherits from `LLaDA2MoeAttention` as the weights of the module stays
-    untouched. The only required change would be on the forward pass where it needs to correctly call the public API of
-    flash attention and deal with padding tokens in case the input contains any of them.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        # TODO: Should be removed once Flash Attention for RoCm is bumped to 2.1.
-        # flash_attn<2.1 generates top-left aligned causal mask, while what is needed here is bottom-right alignement, that was made default for flash_attn>=2.1. This attribute is used to handle this difference. Reference: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.1.0.
-        # Beware that with flash_attn<2.1, using q_seqlen != k_seqlen (except for the case q_seqlen == 1) produces a wrong mask (top-left).
-        self._flash_attn_uses_top_left_mask = not is_flash_attn_greater_or_equal_2_10()
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.LongTensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Cache] = None,
-        output_attentions: bool = False,
-        use_cache: bool = False,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
-        **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        # LLaDA2MoeFlashAttention2 attention does not support output_attentions
-        output_attentions = False
-
-        bsz, q_len, _ = hidden_states.size()
-
-        # Flash attention requires the input to have the shape
-        # batch_size x seq_length x head_dim x hidden_dim
-        # therefore we just need to keep the original shape
-
-        qkv = self.query_key_value(hidden_states)
-        qkv = qkv.view(bsz, q_len, self.num_heads + 2 * self.num_key_value_heads, self.head_dim)
-
-        query_states, key_states, value_states = qkv.split(
-            [self.num_heads, self.num_key_value_heads, self.num_key_value_heads], dim=-2
-        )
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        # if self.config.use_qk_norm:
-        query_states = self.query_layernorm(query_states)
-        key_states = self.key_layernorm(key_states)
-
-        cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-        if past_key_value is not None:
-            cache_kwargs = {"sin": sin, "cos": cos}
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
-        # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
-        # to be able to avoid many of these transpose/reshape/view.
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        dropout_rate = self.attention_dropout if self.training else 0.0
-
-        # In PEFT, usually we cast the layer norms in float32 for training stability reasons
-        # therefore the input hidden states gets silently cast in float32. Hence, we need
-        # cast them back in the correct dtype just to be sure everything works as expected.
-        # This might slow down training & inference so it is recommended to not cast the LayerNorms
-        # in fp32. (LLaDA2MoeRMSNorm handles it correctly)
-
-        input_dtype = query_states.dtype
-        if input_dtype == torch.float32:
-            # Handle the case where the model is quantized
-            if hasattr(self.config, "_pre_quantization_dtype"):
-                target_dtype = self.config._pre_quantization_dtype
-            elif torch.is_autocast_enabled():
-                target_dtype = torch.get_autocast_gpu_dtype()
-            else:
-                target_dtype = self.query_key_value.weight.dtype
-
-            logger.warning_once(
-                f"The input hidden states seems to be silently casted in float32, this might be related to"
-                f" the fact you have upcasted embedding or layer norm layers in float32. We will cast back the input in"
-                f" {target_dtype}."
-            )
-
-            query_states = query_states.to(target_dtype)
-            key_states = key_states.to(target_dtype)
-            value_states = value_states.to(target_dtype)
-
-        attn_output = self._flash_attention_forward(
-            query_states, key_states, value_states, attention_mask, q_len, dropout=dropout_rate
-        )
-
-        attn_output = attn_output.reshape(bsz, q_len, -1).contiguous()
-        attn_output = self.dense(attn_output)
-
-        if not output_attentions:
-            attn_weights = None
-
-        return attn_output, attn_weights, past_key_value
-
-    def _flash_attention_forward(
-        self, query_states, key_states, value_states, attention_mask, query_length, dropout=0.0, softmax_scale=None
-    ):
-        """
-        Calls the forward method of Flash Attention - if the input hidden states contain at least one padding token
-        first unpad the input, then computes the attention scores and pad the final attention scores.
-
-        Args:
-            query_states (`torch.Tensor`):
-                Input query states to be passed to Flash Attention API
-            key_states (`torch.Tensor`):
-                Input key states to be passed to Flash Attention API
-            value_states (`torch.Tensor`):
-                Input value states to be passed to Flash Attention API
-            attention_mask (`torch.Tensor`):
-                The padding mask - corresponds to a tensor of size `(batch_size, seq_len)` where 0 stands for the
-                position of padding tokens and 1 for the position of non-padding tokens.
-            dropout (`int`, *optional*):
-                Attention dropout
-            softmax_scale (`float`, *optional*):
-                The scaling of QK^T before applying softmax. Default to 1 / sqrt(head_dim)
-            query_length (`int`):
-                The length of the query sequence in terms of tokens. This represents the number of tokens in the
-                `query_states` tensor along the sequence dimension. It is used to determine the effective sequence
-                length for attention computations.
-        """
-        if not self._flash_attn_uses_top_left_mask:
-            causal = self.is_causal
-        else:
-            # TODO: Remove the `query_length != 1` check once Flash Attention for RoCm is bumped to 2.1. For details, please see the comment in LLaDA2MoeFlashAttention2 __init__.
-            causal = self.is_causal and query_length != 1
-
-        # Contains at least one padding token in the sequence
-        if attention_mask is not None:
-            batch_size = query_states.shape[0]
-            query_states, key_states, value_states, indices_q, cu_seq_lens, max_seq_lens = self._upad_input(
-                query_states, key_states, value_states, attention_mask, query_length
-            )
-
-            cu_seqlens_q, cu_seqlens_k = cu_seq_lens
-            max_seqlen_in_batch_q, max_seqlen_in_batch_k = max_seq_lens
-
-            attn_output_unpad = flash_attn_varlen_func(
-                query_states,
-                key_states,
-                value_states,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=max_seqlen_in_batch_q,
-                max_seqlen_k=max_seqlen_in_batch_k,
-                dropout_p=dropout,
-                softmax_scale=softmax_scale,
-                causal=causal,
-            )
-
-            attn_output = pad_input(attn_output_unpad, indices_q, batch_size, query_length)
-        else:
-            attn_output = flash_attn_func(
-                query_states, key_states, value_states, dropout, softmax_scale=softmax_scale, causal=causal
-            )
-
-        return attn_output
-
-    def _upad_input(self, query_layer, key_layer, value_layer, attention_mask, query_length):
-        indices_k, cu_seqlens_k, max_seqlen_in_batch_k = _get_unpad_data(attention_mask)
-        batch_size, kv_seq_len, num_key_value_heads, head_dim = key_layer.shape
-
-        key_layer = index_first_axis(
-            key_layer.reshape(batch_size * kv_seq_len, num_key_value_heads, head_dim), indices_k
-        )
-        value_layer = index_first_axis(
-            value_layer.reshape(batch_size * kv_seq_len, num_key_value_heads, head_dim), indices_k
-        )
-        if query_length == kv_seq_len:
-            query_layer = index_first_axis(
-                query_layer.reshape(batch_size * kv_seq_len, self.num_heads, head_dim), indices_k
-            )
-            cu_seqlens_q = cu_seqlens_k
-            max_seqlen_in_batch_q = max_seqlen_in_batch_k
-            indices_q = indices_k
-        elif query_length == 1:
-            max_seqlen_in_batch_q = 1
-            cu_seqlens_q = torch.arange(
-                batch_size + 1, dtype=torch.int32, device=query_layer.device
-            )  # There is a memcpy here, that is very bad.
-            indices_q = cu_seqlens_q[:-1]
-            query_layer = query_layer.squeeze(1)
-        else:
-            # The -q_len: slice assumes left padding.
-            attention_mask = attention_mask[:, -query_length:]
-            query_layer, indices_q, cu_seqlens_q, max_seqlen_in_batch_q = unpad_input(query_layer, attention_mask)
-
-        return (
-            query_layer,
-            key_layer,
-            value_layer,
-            indices_q,
-            (cu_seqlens_q, cu_seqlens_k),
-            (max_seqlen_in_batch_q, max_seqlen_in_batch_k),
-        )
-
-
-# Copied from transformers.models.llama.modeling_llama.LlamaSdpaAttention with Llama->LLaDA2Moe
-class LLaDA2MoeSdpaAttention(LLaDA2MoeAttention):
-    """
-    LLaDA2Moe attention module using torch.nn.functional.scaled_dot_product_attention. This module inherits from
-    `LLaDA2MoeAttention` as the weights of the module stays untouched. The only changes are on the forward pass to adapt to
-    SDPA API.
-    """
-
-    # Adapted from LLaDA2MoeAttention.forward
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Cache] = None,
-        output_attentions: bool = False,
-        use_cache: bool = False,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
-        cache_position: Optional[torch.LongTensor] = None,
-        replace_position= None,
-        **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        if output_attentions:
-            # TODO: Improve this warning with e.g. `model.config.attn_implementation = "manual"` once this is implemented.
-            logger.warning_once(
-                "LLaDA2MoeModel is using LLaDA2MoeSdpaAttention, but `torch.nn.functional.scaled_dot_product_attention` does not support `output_attentions=True`. Falling back to the manual attention implementation, "
-                'but specifying the manual implementation will be required from Transformers version v5.0.0 onwards. This warning can be removed using the argument `attn_implementation="eager"` when loading the model.'
-            )
-            return super().forward(
-                hidden_states=hidden_states,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_value=past_key_value,
-                output_attentions=output_attentions,
-                use_cache=use_cache,
-                cache_position=cache_position,
-                position_embeddings=position_embeddings,
-            )
-
-        bsz, q_len, _ = hidden_states.size()
-
-        # vanilla version
-        # qkv = self.query_key_value(hidden_states)
-        # qkv = qkv.view(bsz, q_len, self.num_heads + 2 * self.num_key_value_heads, self.head_dim)
-
-        # query_states, key_states, value_states = qkv.split(
-        #     [self.num_heads, self.num_key_value_heads, self.num_key_value_heads], dim=-2
-        # )
-
-        #tp version
-        qkv = self.query_key_value(hidden_states) 
-        # print("in sdpa ", qkv.shape, self.num_heads, self.num_key_value_heads, self.tp_size, self.num_heads//self.tp_size, self.num_key_value_heads//self.tp_size)
-        qkv = qkv.view(bsz, q_len, self.num_heads//self.tp_size + 2 * self.num_key_value_heads//self.tp_size, self.head_dim)
-        query_states, key_states, value_states = qkv.split(
-            [self.num_heads//self.tp_size, self.num_key_value_heads//self.tp_size, self.num_key_value_heads//self.tp_size], dim=-2
-        )
-        
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        # if self.config.use_qk_norm:
-        query_states = self.query_layernorm(query_states)
-        key_states = self.key_layernorm(key_states)
-
-        cos, sin = position_embeddings
-        # print('shape in sdpa:', query_states.shape, key_states.shape, cos.shape, sin.shape)
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-        # if past_key_value is not None:
-        #     cache_kwargs = {"sin": sin, "cos": cos}
-        #     key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
-        if past_key_value is not None:
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, replace_position)
-        
-        if use_cache:
-            past_key_value = (key_states, value_states)
-
-        key_states = repeat_kv(key_states, self.num_key_value_groups)
-        value_states = repeat_kv(value_states, self.num_key_value_groups)
-
-        if attention_mask is not None:
-            kv_seq_len = key_states.shape[-2]
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
-              attention_mask = attention_mask.unsqueeze(1)
-                # raise ValueError(
-                #     f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
-                # )
-
-        # SDPA with memory-efficient backend is currently (torch==2.1.2) bugged with non-contiguous inputs with custom attn_mask,
-        # Reference: https://github.com/pytorch/pytorch/issues/112577.
-        if query_states.device.type == "cuda" and attention_mask is not None:
-            query_states = query_states.contiguous()
-            key_states = key_states.contiguous()
-            value_states = value_states.contiguous()
-
-        attention_mask = attention_mask.bool() if attention_mask is not None else None
-
-        attn_output = torch.nn.functional.scaled_dot_product_attention(
+        attn_output, attn_weights = attention_interface(
+            self,
             query_states,
             key_states,
             value_states,
-            attn_mask=attention_mask,
-            dropout_p=self.attention_dropout if self.training else 0.0,
-            # The q_len > 1 is necessary to match with AttentionMaskConverter.to_causal_4d that does not create a causal mask in case q_len == 1.
-            is_causal=self.is_causal and attention_mask is None and q_len > 1,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,  # diff with Llama
+            **kwargs,
         )
 
-        attn_output = attn_output.transpose(1, 2).contiguous()
-        attn_output = attn_output.reshape(bsz, q_len, -1)
-
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.dense(attn_output)
 
-        return attn_output, None, past_key_value
-
-
-ATTENTION_CLASSES = {
-    "eager": LLaDA2MoeAttention,
-    "flash_attention_2": LLaDA2MoeFlashAttention2,
-    "sdpa": LLaDA2MoeSdpaAttention,
-}
-
-
-class LLaDA2MoeMTPLayer(nn.Module):
-    def __init__(self, config: LLaDA2MoeConfig, layer_idx: int):
-        super().__init__()
-        self.layer_idx = layer_idx
-        self.input_layernorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.enorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
-        self.post_attention_layernorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attention = ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
-        self.mlp = LLaDA2MoeSparseMoeBlock(config)
-
-        self.hnorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.final_layernorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-    def forward(
-        self,
-        input_embeds,
-        hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Tuple[torch.Tensor]] = None,
-        output_attentions: Optional[bool] = False,
-        output_router_logits: Optional[bool] = False,
-        use_cache: Optional[bool] = False,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
-        **kwargs,
-    ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
-        input_embeds = self.enorm(input_embeds)
-        hidden_states = self.hnorm(hidden_states)
-        hidden_states = self.eh_proj(torch.cat([input_embeds, hidden_states], dim=-1))
-        residual = hidden_states
-
-        hidden_states = self.input_layernorm(hidden_states)
-
-        # Self Attention
-        hidden_states, self_attn_weights, present_key_value = self.attention(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_value=past_key_value,
-            output_attentions=output_attentions,
-            position_embeddings=position_embeddings,
-            use_cache=use_cache,
-        )
-        hidden_states = residual + hidden_states
-
-        # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        if isinstance(hidden_states, tuple):
-            hidden_states, router_logits = hidden_states
-        else:
-            router_logits = None
-        hidden_states = residual + hidden_states.to(residual.device)
-        hidden_states = self.final_layernorm(hidden_states)
-
-        outputs = (hidden_states,)
-
-        if output_attentions:
-            outputs += (self_attn_weights,)
-
-        if use_cache:
-            outputs += (present_key_value,)
-
-        if output_router_logits:
-            outputs += (router_logits,)
-
-        return outputs
+        return attn_output, attn_weights, past_key_value
 
 
 class LLaDA2MoeDecoderLayer(nn.Module):
     def __init__(self, config: LLaDA2MoeConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.attention = ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
+
+        self.attention = LLaDA2MoeAttention(config=config, layer_idx=layer_idx)
 
         self.mlp = (
-            LLaDA2MoeSparseMoeBlock(config, prefix=f"model.layers.{layer_idx}.mlp")
-            if (config.num_experts is not None and layer_idx >= config.first_k_dense_replace)
+            LLaDA2MoeSparseMoeBlock(config)
+            if (
+                config.num_experts is not None
+                and layer_idx >= config.first_k_dense_replace
+            )
             else LLaDA2MoeMLP(config=config, intermediate_size=config.intermediate_size)
         )
-        self.input_layernorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = LLaDA2MoeRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.post_attention_layernorm = LLaDA2MoeRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        # past_key_value: Optional[Tuple[torch.Tensor]] = None,
-        past_key_value: Optional[Cache] = None,
+        past_key_value: Optional[tuple[torch.Tensor]] = None,
         output_attentions: Optional[bool] = False,
         output_router_logits: Optional[bool] = False,
         use_cache: Optional[bool] = False,
-        cache_position: Optional[torch.LongTensor] = None,
-        replace_position: Optional[torch.LongTensor] = None,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
+        position_embeddings: Optional[
+            tuple[torch.Tensor, torch.Tensor]
+        ] = None,  # necessary, but kept here for BC
+        refresh_experts: Optional[bool] = False,
         **kwargs,
-    ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+    ) -> tuple[
+        torch.FloatTensor, Optional[tuple[torch.FloatTensor, torch.FloatTensor]]
+    ]:
         """
         Args:
             hidden_states (`torch.FloatTensor`): input to the layer of shape `(batch, seq_len, embed_dim)`
@@ -1226,28 +799,21 @@ class LLaDA2MoeDecoderLayer(nn.Module):
         hidden_states = self.input_layernorm(hidden_states)
 
         # Self Attention
-        # print(hidden_states.shape)
-        # print("attn_mask")
-        # print(attention_mask.shape)
-        # print("position_ids")
-        # print(position_ids.shape)
         hidden_states, self_attn_weights, present_key_value = self.attention(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_value=past_key_value,
             output_attentions=output_attentions,
-            use_cache=use_cache,
-            cache_position=cache_position,
             position_embeddings=position_embeddings,
-            replace_position=replace_position,
+            use_cache=use_cache,
         )
         hidden_states = residual + hidden_states
 
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states, refresh_experts)
         if isinstance(hidden_states, tuple):
             hidden_states, router_logits = hidden_states
         else:
@@ -1268,7 +834,7 @@ class LLaDA2MoeDecoderLayer(nn.Module):
         return outputs
 
 
-LLaDA2Moe_START_DOCSTRING = r"""
+LLADA2MOE_START_DOCSTRING = r"""
     This model inherits from [`PreTrainedModel`]. Check the superclass documentation for the generic methods the
     library implements for all its model (such as downloading or saving, resizing the input embeddings, pruning heads
     etc.)
@@ -1287,16 +853,17 @@ LLaDA2Moe_START_DOCSTRING = r"""
 
 @add_start_docstrings(
     "The bare LLaDA2Moe Model outputting raw hidden-states without any specific head on top.",
-    LLaDA2Moe_START_DOCSTRING,
+    LLADA2MOE_START_DOCSTRING,
 )
 class LLaDA2MoePreTrainedModel(PreTrainedModel):
     config_class = LLaDA2MoeConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["LLaDA2MoeDecoderLayer"]
-    _skip_keys_device_placement = "past_key_values"
-    _supports_flash_attn_2 = True
+    _skip_keys_device_placement = ["past_key_values"]
+    _supports_flash_attn_2 = False
     _supports_sdpa = True
+    _supports_flex_attn = True
     _supports_cache_class = True
 
     def _init_weights(self, module):
@@ -1311,7 +878,7 @@ class LLaDA2MoePreTrainedModel(PreTrainedModel):
                 module.weight.data[module.padding_idx].zero_()
 
 
-LLaDA2Moe_INPUTS_DOCSTRING = r"""
+LLADA2MOE_INPUTS_DOCSTRING = r"""
     Args:
         input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
             Indices of input sequence tokens in the vocabulary. Padding will be ignored by default should you provide
@@ -1383,7 +950,7 @@ LLaDA2Moe_INPUTS_DOCSTRING = r"""
 
 @add_start_docstrings(
     "The bare LLaDA2Moe Model outputting raw hidden-states without any specific head on top.",
-    LLaDA2Moe_START_DOCSTRING,
+    LLADA2MOE_START_DOCSTRING,
 )
 class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
     """
@@ -1397,18 +964,18 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
-        self.num_nextn_predict_layers = 0
 
-        self.word_embeddings = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
-        self.layers = []
-        for layer_idx in range(config.num_hidden_layers + self.num_nextn_predict_layers):
-            layer_cls = LLaDA2MoeDecoderLayer if layer_idx < config.num_hidden_layers else LLaDA2MoeMTPLayer
-            self.layers.append(layer_cls(config, layer_idx))
-
-        self.layers = nn.ModuleList(self.layers)
-
+        self.word_embeddings = nn.Embedding(
+            config.vocab_size, config.hidden_size, self.padding_idx
+        )
+        self.layers = nn.ModuleList(
+            [
+                LLaDA2MoeDecoderLayer(config, layer_idx)
+                for layer_idx in range(config.num_hidden_layers)
+            ]
+        )
         self._use_sdpa = config._attn_implementation == "sdpa"
-        self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
+        self._use_flex_attention = config._attn_implementation == "flex_attention"
         self.norm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = LLaDA2MoeRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
@@ -1421,38 +988,48 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
     def set_input_embeddings(self, value):
         self.word_embeddings = value
 
-    @add_start_docstrings_to_model_forward(LLaDA2Moe_INPUTS_DOCSTRING)
+    @add_start_docstrings_to_model_forward(LLADA2MOE_INPUTS_DOCSTRING)
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        # past_key_values: Optional[List[torch.FloatTensor]] = None,
-        past_key_values: Optional[Cache] = None,
+        past_key_values: Optional[list[torch.FloatTensor]] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         use_cache: Optional[bool] = None,
         output_attentions: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
         output_router_logits: Optional[bool] = None,
         return_dict: Optional[bool] = None,
-        cache_position: Optional[torch.LongTensor] = None, # add extra cache_position / replace position for dInfer kvcache managerment
-        replace_position: Optional[torch.LongTensor] = None,
+        refresh_experts: Optional[bool] = False,
         **kwargs,
-    ) -> Union[Tuple, MoeV2ModelOutputWithPast]:
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+    ) -> tuple | MoeModelOutputWithPast:
+        output_attentions = (
+            output_attentions
+            if output_attentions is not None
+            else self.config.output_attentions
+        )
         output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+            output_hidden_states
+            if output_hidden_states is not None
+            else self.config.output_hidden_states
         )
         output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
+            output_router_logits
+            if output_router_logits is not None
+            else self.config.output_router_logits
         )
         use_cache = use_cache if use_cache is not None else self.config.use_cache
 
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = (
+            return_dict if return_dict is not None else self.config.use_return_dict
+        )
 
         # retrieve input_ids and inputs_embeds
         if input_ids is not None and inputs_embeds is not None:
-            raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
+            raise ValueError(
+                "You cannot specify both input_ids and inputs_embeds at the same time"
+            )
         elif input_ids is not None:
             batch_size, seq_length = input_ids.shape[:2]
         elif inputs_embeds is not None:
@@ -1473,39 +1050,28 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
 
-        # past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+        past_seen_tokens = (
+            past_key_values.get_seq_length() if past_key_values is not None else 0
+        )
 
-        # if position_ids is None:
-            # position_ids = torch.arange(
-            #     past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
-            # )
-            # position_ids = position_ids.unsqueeze(0)
-        
-        # 
         if position_ids is None:
-            if replace_position is not None:
-                position_ids = torch.arange(replace_position[0], replace_position[1], device=inputs_embeds.device, dtype=torch.long).unsqueeze(0)
-            else:
-                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device, dtype=torch.long).unsqueeze(0)
-
-
-        # if self._use_flash_attention_2:
-        #     # 2d mask is passed through the layers
-        #     attention_mask = attention_mask if (attention_mask is not None and 0 in attention_mask) else None
-        # elif self._use_sdpa and not output_attentions:
-        #     # output_attentions=True can not be supported when using SDPA, and we fall back on
-        #     # the manual implementation that requires a 4D causal mask in all cases.
-        #     attention_mask = _prepare_4d_causal_attention_mask_for_sdpa(
-        #         attention_mask,
-        #         (batch_size, seq_length),
-        #         inputs_embeds,
-        #         past_seen_tokens,
-        #     )
-        # else:
-        #     # 4d mask is passed through the layers
-        #     attention_mask = _prepare_4d_causal_attention_mask(
-        #         attention_mask, (batch_size, seq_length), inputs_embeds, past_seen_tokens
-        #     )
+            position_ids = torch.arange(
+                past_seen_tokens,
+                past_seen_tokens + inputs_embeds.shape[1],
+                device=inputs_embeds.device,
+            )
+            position_ids = position_ids.unsqueeze(0)
+        if attention_mask.size() == (batch_size, 1, seq_length, seq_length):
+            attention_mask = _prepare_4d_causal_attention_mask_for_sdpa(
+                attention_mask,
+                (batch_size, seq_length),
+                inputs_embeds,
+                past_seen_tokens,
+            )
+        else:
+            raise ValueError(
+                f"LLaDA2.0 only support block attention mask with shape: {(batch_size, 1, seq_length, seq_length)}, the input attention with shape {attention_mask.size()=}!"
+            )
 
         # embed positions
         hidden_states = inputs_embeds
@@ -1517,12 +1083,9 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
         all_router_logits = () if output_router_logits else None
-        # next_decoder_cache = None
-        next_decoder_cache = []
-        layers = self.layers[: -self.num_nextn_predict_layers] if self.num_nextn_predict_layers > 0 else self.layers
-        mtp_layers = self.layers[-self.num_nextn_predict_layers :] if self.num_nextn_predict_layers > 0 else None
+        next_decoder_cache = None
 
-        for decoder_layer in layers:
+        for decoder_layer in self.layers:
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
@@ -1548,16 +1111,12 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
                     output_router_logits=output_router_logits,
                     use_cache=use_cache,
                     position_embeddings=position_embeddings,
-                    cache_position=cache_position, # add 2 extra cache args
-                    replace_position=replace_position,
-
+                    refresh_experts=refresh_experts,
                 )
             hidden_states = layer_outputs[0]
 
             if use_cache:
-                # next_decoder_cache = layer_outputs[2 if output_attentions else 1]
-                next_decoder_cache.extend(layer_outputs[2 if output_attentions else 1])
-
+                next_decoder_cache = layer_outputs[2 if output_attentions else 1]
 
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
@@ -1566,77 +1125,30 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
                 all_router_logits += (layer_outputs[-1],)
 
         hidden_states = self.norm(hidden_states)
-        main_hidden_states = hidden_states
 
         # add hidden states from the last decoder layer
         if output_hidden_states:
-            all_hidden_states += (main_hidden_states,)
-
-
-        mtp_hidden_states = None
-
-        if mtp_layers:
-            for decoder_layer in mtp_layers:
-                input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
-                inputs_embeds = self.word_embeddings(input_ids)
-
-                if self.gradient_checkpointing and self.training:
-                    layer_outputs = self._gradient_checkpointing_func(
-                        decoder_layer.__call__,
-                        inputs_embeds,
-                        hidden_states,
-                        attention_mask,
-                        position_ids,
-                        past_key_values,
-                        output_attentions,
-                        output_router_logits,
-                        use_cache,
-                        position_embeddings,
-                    )
-                else:
-                    layer_outputs = decoder_layer(
-                        inputs_embeds,
-                        hidden_states,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        past_key_value=past_key_values,
-                        output_attentions=output_attentions,
-                        output_router_logits=output_router_logits,
-                        use_cache=use_cache,
-                        position_embeddings=position_embeddings,
-                    )
-                if mtp_hidden_states is None:
-                    mtp_hidden_states = []
-                hidden_states = layer_outputs[0]
-                mtp_hidden_states.append(hidden_states)
-
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
-
-                if use_cache:
-                    next_decoder_cache = layer_outputs[2 if output_attentions else 1]
-
-                if output_attentions:
-                    all_self_attns += (layer_outputs[1],)
-
-                if output_router_logits and layer_outputs[-1] is not None:
-                    all_router_logits += (layer_outputs[-1],)
+            all_hidden_states += (hidden_states,)
 
         next_cache = None
         if use_cache:
             next_cache = next_decoder_cache
-
         if not return_dict:
             return tuple(
                 v
-                for v in [main_hidden_states, next_cache, all_hidden_states, all_self_attns, all_router_logits]
+                for v in [
+                    hidden_states,
+                    next_cache,
+                    all_hidden_states,
+                    all_self_attns,
+                    all_router_logits,
+                ]
                 if v is not None
             )
-        return MoeV2ModelOutputWithPast(
-            last_hidden_state=main_hidden_states,
+        return MoeModelOutputWithPast(
+            last_hidden_state=hidden_states,
             past_key_values=next_cache,
             hidden_states=all_hidden_states,
-            mtp_hidden_states=mtp_hidden_states,
             attentions=all_self_attns,
             router_logits=all_router_logits,
         )
@@ -1650,19 +1162,16 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
         self.model = LLaDA2MoeModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.num_nextn_predict_layers = 0
-        self.mtp_loss_scaling_factor = 0
 
-        # # Initialize weights and apply final processing
-        # self.post_init()
         # Initialize weights and apply final processing
-        self._tp_size = 1
         self.post_init()
-        self._tp_plan = {
-            "layers.*.attention.query_key_value": "qkv",
-            "layers.*.attention.dense": "rowwise",
-        }
-        self.init_h2e_module()
+        self.predictive_offload_enabled = False
+        self.collect_stats = False
+        self.jump_steps = 1
+        self.moe_layers: list[tuple[int, LLaDA2MoeSparseMoeBlock]] = []
+        for layer_idx, layer in enumerate(self.model.layers):
+            if isinstance(layer.mlp, LLaDA2MoeSparseMoeBlock):
+                self.moe_layers.append((layer_idx, layer.mlp))
 
     def get_input_embeddings(self):
         return self.model.word_embeddings
@@ -1681,178 +1190,131 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
 
     def get_decoder(self):
         return self.model
-        
-    def load_state_dict(self, model_dir, strict=True, dtype=torch.bfloat16, device=None):
-        num_experts = self.config.num_experts
-        moe_intermediate_size = self.config.moe_intermediate_size
-        num_layers = self.config.num_hidden_layers
-        ep_rank = get_tensor_model_parallel_rank()
-        ep_size = get_tensor_model_parallel_world_size()
-        expert_start = ep_rank * num_experts // ep_size
-        expert_end = (ep_rank + 1) * num_experts // ep_size
-        index_path = Path(model_dir) / "model.safetensors.index.json"
-        with open(index_path, "r") as f:
-            index = json.load(f)
 
-        weight_map = index["weight_map"]
-        shard_files = {v for v in weight_map.values()}
-
-        state_dict = {}
-        # print(shard_files)
-        for shard in tqdm.tqdm(sorted(shard_files)):
-            shard_path = Path(model_dir) / shard
-            if not shard_path.exists():
-                raise FileNotFoundError(f"Missing shard: {shard_path}")
-            
-            with torch.inference_mode():
-                file_state_dict = load_file(str(shard_path))
-                filtered_file_state_dict = {}
-                for key, value in file_state_dict.items():
-                    if ".mlp.experts." in key:
-                        layer_id = int(key.split(".mlp.experts.")[0].split(".")[-1])
-                        expert_id = int(key.split(".mlp.experts.")[1].split(".")[0])
-                        if expert_start <= expert_id < expert_end:
-                            filtered_file_state_dict[key] = value
-                    else:
-                        filtered_file_state_dict[key] = value
-                            
-                        
-                state_dict.update(filtered_file_state_dict)
-
-        new_state_dict = {}
-        gate_projs = [{} for _ in range(num_layers)]
-        up_projs = [{} for _ in range(num_layers)]
-        down_projs = [{} for _ in range(num_layers)]
-        for key, value in tqdm.tqdm(state_dict.items()):
-            if ".mlp.experts." in key:
-                layer_id = int(key.split(".mlp.experts.")[0].split(".")[-1])
-                expert_id = int(key.split(".mlp.experts.")[1].split(".")[0])
-                if layer_id < num_layers:
-                    if "gate_proj" in key:
-                        gate_projs[layer_id][expert_id-expert_start] = value
-                    elif "up_proj" in key:
-                        up_projs[layer_id][expert_id-expert_start] = value
-                    elif "down_proj" in key:
-                        down_projs[layer_id][expert_id-expert_start] = value
+    @torch.no_grad()
+    def _move_non_expert_modules_to_device(self, device: torch.device | str) -> None:
+        self.model.word_embeddings.to(device)
+        self.model.norm.to(device)
+        self.model.rotary_emb.to(device)
+        self.lm_head.to(device)
+        for layer in self.model.layers:
+            layer.input_layernorm.to(device)
+            layer.post_attention_layernorm.to(device)
+            layer.attention.to(device)
+            if isinstance(layer.mlp, LLaDA2MoeSparseMoeBlock):
+                layer.mlp.gate.to(device)
+                if hasattr(layer.mlp, "shared_experts"):
+                    layer.mlp.shared_experts.to(device)
             else:
-                new_state_dict[key] = value
+                layer.mlp.to(device)
 
-        del state_dict
-        for layer_id in tqdm.trange(num_layers):
-            if f"model.layers.{layer_id}.mlp.w1" in new_state_dict.keys():
-                ep_rank = get_tensor_model_parallel_rank()
-                ep_size = get_tensor_model_parallel_world_size()
-                size = divide(new_state_dict[f"model.layers.{layer_id}.mlp.w1"].shape[0], ep_size)
-                new_state_dict[f"model.layers.{layer_id}.mlp.experts.w13_weight"] = new_state_dict[f"model.layers.{layer_id}.mlp.w1"][ep_rank*size:(ep_rank+1)*size]
-                new_state_dict[f"model.layers.{layer_id}.mlp.experts.w2_weight"] = new_state_dict[f"model.layers.{layer_id}.mlp.w2"][ep_rank*size:(ep_rank+1)*size]
-                del new_state_dict[f"model.layers.{layer_id}.mlp.w1"]
-                del new_state_dict[f"model.layers.{layer_id}.mlp.w2"]
-            else:
-                w13_weight = []
-                w2_weight = []
-                if 0 in gate_projs[layer_id].keys():
-                    for expert_id in range(num_experts//ep_size):
-                        gate_proj = gate_projs[layer_id][expert_id].to(device)
-                        up_proj = up_projs[layer_id][expert_id].to(device)
-                        down_proj = down_projs[layer_id][expert_id].to(device)
-                        w13_weight.append(torch.cat([gate_proj, up_proj], dim=0))
-                        w2_weight.append(down_proj)
-                    w13_weight = torch.stack(w13_weight, dim=0)
-                    w2_weight = torch.stack(w2_weight, dim=0)
-                    new_state_dict[f"model.layers.{layer_id}.mlp.experts.w13_weight"] = w13_weight.contiguous().to(device)
-                    new_state_dict[f"model.layers.{layer_id}.mlp.experts.w2_weight"] = w2_weight.contiguous().to(device)
-                    del w13_weight, w2_weight
+    def _estimate_expert_parameter_bytes(self) -> int:
+        _, moe_block = self.moe_layers[0]
+        return sum(
+            parameter.numel() * parameter.element_size()
+            for parameter in moe_block.experts[0].parameters()
+        )
 
+    @torch.no_grad()
+    def enable_predictive_expert_offload(
+        self,
+        max_gpu_experts_per_layer: int,
+        reserve_vram_gb: float = 1.5,
+        collect_stats: bool = False,
+        jump_steps: int = 1,
+        expert_devices: str | list[int] | tuple[int, ...] | None = None,
+    ) -> dict[str, Any]:
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA is not available; predictive expert offloading requires a GPU."
+            )
 
-        # print("====new_state_dict")
-        # for key, value in new_state_dict.items():
-        #     # if int(key.split(".")[3])<num_layers:
-        #     print(key, value.shape, value.dtype)
+        if expert_devices is None:
+            device_ids = [torch.cuda.current_device()]
+        elif isinstance(expert_devices, str):
+            device_ids = [int(value) for value in expert_devices.replace(",", "+").split("+")]
+        else:
+            device_ids = [int(value) for value in expert_devices]
+        if not device_ids or len(set(device_ids)) != len(device_ids):
+            raise ValueError(f"expert_devices must contain unique CUDA device IDs: {expert_devices!r}")
+        if any(device_id < 0 or device_id >= torch.cuda.device_count() for device_id in device_ids):
+            raise ValueError(
+                f"expert_devices={device_ids} but only {torch.cuda.device_count()} CUDA devices are visible"
+            )
+        devices = tuple(torch.device(f"cuda:{device_id}") for device_id in device_ids)
+        self._move_non_expert_modules_to_device(devices[0])
 
-        # print("====self.state_dict")
-        # for key, value in self.state_dict().items():
-        #     print(key, value.shape, value.dtype)
+        memory_by_device = []
+        capacities = []
+        aggregate_capacity = 0
+        expert_param_bytes = self._estimate_expert_parameter_bytes()
+        for device in devices:
+            free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+            reserve_bytes = max(
+                int(reserve_vram_gb * (1024**3)),
+                int(0.1 * total_bytes),
+            )
+            usable_bytes = max(0, free_bytes - reserve_bytes)
+            capacity = usable_bytes // (expert_param_bytes * len(self.moe_layers))
+            aggregate_capacity += capacity
+            capacities.append(capacity)
+            memory_by_device.append({
+                "device": str(device),
+                "free_bytes": free_bytes,
+                "total_bytes": total_bytes,
+                "reserve_bytes": reserve_bytes,
+                "expert_capacity_per_layer": capacity,
+            })
 
-        new_state_dict_keys = new_state_dict.keys()
-        self_state_dict_keys = self.state_dict().keys()
-        
-        unused_keys = []
-        for key in new_state_dict_keys:
-            if key not in self_state_dict_keys:
-                unused_keys.append(key)
+        max_budget = min(max_gpu_experts_per_layer, self.config.num_experts)
+        assert 0 <= max_budget
 
-        not_inited_keys = []
-        for key in self_state_dict_keys:
-            if key not in new_state_dict_keys:
-                not_inited_keys.append(key) 
+        gpu_expert_budget = min(max_budget, aggregate_capacity)
 
-        print("unused_keys", unused_keys)    
-        print("not_inited_keys", not_inited_keys)    
-        
-        
+        for _, moe_block in self.moe_layers:
+            moe_block.enable_offload(
+                gpu_expert_budget=gpu_expert_budget,
+                expert_devices=devices,
+                expert_device_capacities=tuple(capacities),
+                collect_stats=collect_stats,
+            )
 
-        # 调用父类方法加载
-        # super().load_state_dict(new_state_dict, strict=strict)
-        for key, value in tqdm.tqdm(new_state_dict.items()):
-            new_state_dict[key] = value.to(device)
-        params_dict = dict(self.named_parameters())
-        buffer_dict = dict(self.named_buffers())
-        for name, loaded_weight in new_state_dict.items():
-            if name in params_dict:
-                param = params_dict[name]
-                param.data = loaded_weight
-            elif name in buffer_dict:
-                buffer = buffer_dict[name]
-                buffer.data = loaded_weight
-            else:
-                print('params not matching:', name)
-        # super().load_state_dict(new_state_dict, strict=strict)
-        for name, param in self.named_parameters():
-            if '.mlp.gate.expert_bias' in name:
-                param.data = param.data.to(torch.float32)
-            else:
-                param.data = param.data.to(dtype)
-    
-            
+        self.collect_stats = collect_stats
+        self.predictive_offload_enabled = True
+        self.jump_steps = jump_steps
+        return {
+            "enabled": self.predictive_offload_enabled,
+            "gpu_expert_budget_per_layer": gpu_expert_budget,
+            "num_sparse_moe_layers": len(self.moe_layers),
+            "expert_param_bytes": expert_param_bytes,
+            "expert_devices": [str(device) for device in devices],
+            "memory_by_device": memory_by_device,
+            "jump_steps": jump_steps,
+        }
 
+    def get_offload_stats(self) -> dict[str, int]:
+        total_stats: dict[str, int] = {}
+        for layer_idx, moe_block in self.moe_layers:
+            for key, value in moe_block.offload_stats.items():
+                total_stats[key] = total_stats.get(key, 0) + value    
+        return total_stats
 
-    def load_sharded_safetensors(self, model_dir):
-        index_path = Path(model_dir) / "model.safetensors.index.json"
-        with open(index_path, "r") as f:
-            index = json.load(f)
+    def get_offload_stats_by_layer(self) -> dict[int, dict[str, int]]:
+        return {
+            layer_idx: dict(moe_block.offload_stats)
+            for layer_idx, moe_block in self.moe_layers
+        }
 
-        weight_map = index["weight_map"]
-        shard_files = {v for v in weight_map.values()}
-
-        state_dict = {}
-        for shard in sorted(shard_files):  
-            shard_path = Path(model_dir) / shard
-            if not shard_path.exists():
-                raise FileNotFoundError(f"Missing shard: {shard_path}")
-            
-            with torch.inference_mode():
-                state_dict.update(load_file(str(shard_path)))
-
-        return state_dict
-
-    def init_h2e_module(self):
-        self.h2e = H2Embed(self.model.word_embeddings, tau=1.0)
-
-    def load_weights(self, model_path, torch_dtype = torch.bfloat16, device=None):
-        self.load_state_dict(model_path, strict=False, dtype=torch_dtype, device=device)
-        self.init_h2e_module()
-
-
-    @add_start_docstrings_to_model_forward(LLaDA2Moe_INPUTS_DOCSTRING)
-    @replace_return_docstrings(output_type=MoEV2CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
+    @add_start_docstrings_to_model_forward(LLADA2MOE_INPUTS_DOCSTRING)
+    @replace_return_docstrings(
+        output_type=MoeCausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC
+    )
     def forward(
         self,
         input_ids: torch.LongTensor = None,
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        replace_position: Optional[torch.LongTensor] = None,
-        # past_key_values: Optional[List[torch.FloatTensor]] = None,
-        past_key_values: Optional[KVCache] = None,
+        past_key_values: Optional[list[torch.FloatTensor]] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         labels: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
@@ -1860,9 +1322,9 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
         output_hidden_states: Optional[bool] = None,
         output_router_logits: Optional[bool] = None,
         return_dict: Optional[bool] = None,
-        num_logits_to_keep: int = 0,
+        refresh_experts: Optional[bool] = False,
         **kwargs,
-    ) -> Union[Tuple, MoEV2CausalLMOutputWithPast]:
+    ) -> tuple | MoeCausalLMOutputWithPast:
         r"""
         Args:
             labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -1888,16 +1350,25 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
-        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+        output_attentions = (
+            output_attentions
+            if output_attentions is not None
+            else self.config.output_attentions
+        )
         output_hidden_states = (
-            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+            output_hidden_states
+            if output_hidden_states is not None
+            else self.config.output_hidden_states
         )
         output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
+            output_router_logits
+            if output_router_logits is not None
+            else self.config.output_router_logits
         )
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
-        # decoder outputs consists`` of (dec_features, layer_state, dec_hidden, dec_attn)
-
+        return_dict = (
+            return_dict if return_dict is not None else self.config.use_return_dict
+        )
+        # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1909,44 +1380,28 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
             output_hidden_states=output_hidden_states,
             output_router_logits=output_router_logits,
             return_dict=return_dict,
-            replace_position=replace_position,
+            refresh_experts=refresh_experts,
             **kwargs,
         )
 
         loss = None
-        all_mtp_loss = None
         aux_loss = None
         hidden_states = outputs[0]
+
         logits = self.lm_head(hidden_states)
         logits = logits.float()
 
         if labels is not None:
-            loss = self.loss_function(logits, labels, self.config.vocab_size, **kwargs)
-
-        all_mtp_logits = None
-        if self.num_nextn_predict_layers > 0:
-            mtp_hidden_states = outputs.mtp_hidden_states
-            shift_labels_mtp = None
-            for i in range(self.num_nextn_predict_layers):
-                mtp_hidden_states = mtp_hidden_states[i]
-                mtp_logits = self.lm_head(mtp_hidden_states).float()
-                if all_mtp_logits is None:
-                    all_mtp_logits = []
-                all_mtp_logits.append(mtp_logits)
-                if labels is not None:
-                    if shift_labels_mtp is None:
-                        shift_labels_mtp = labels.clone()
-                    shift_labels_mtp, _ = roll_tensor(shift_labels_mtp, shifts=-1, dims=-1, fill_value=-100)
-                    mtp_logits_ = mtp_logits.view(-1, self.config.vocab_size)
-                    mtp_loss = self.loss_function(mtp_logits_, shift_labels_mtp.to(mtp_logits_.device).view(-1), self.config.vocab_size, **kwargs)
-                    if loss is not None:
-                        loss += self.mtp_loss_scaling_factor * mtp_loss
-                    else:
-                        loss = self.mtp_loss_scaling_factor * mtp_loss
-
-                    if all_mtp_loss is None:
-                        all_mtp_loss = []
-                    all_mtp_loss.append(mtp_loss)
+            # LLaDA2.0 will use same label position logits
+            shift_logits = logits
+            shift_labels = labels
+            # Flatten the tokens
+            loss_fct = CrossEntropyLoss()
+            shift_logits = shift_logits.view(-1, self.config.vocab_size)
+            shift_labels = shift_labels.view(-1)
+            # Enable model parallelism
+            shift_labels = shift_labels.to(shift_logits.device)
+            loss = loss_fct(shift_logits, shift_labels)
 
         if not return_dict:
             output = (logits,) + outputs[1:]
@@ -1954,50 +1409,343 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
                 output = (aux_loss,) + output
             return (loss,) + output if loss is not None else output
 
-        past_key_values = KVCache(outputs.past_key_values) if outputs.past_key_values is not None else None
-
-        return MoEV2CausalLMOutputWithPast(
+        return MoeCausalLMOutputWithPast(
             loss=loss,
-            mtp_loss=all_mtp_loss,
             aux_loss=aux_loss,
             logits=logits,
-            mtp_logits=all_mtp_logits,
-            # past_key_values=outputs.past_key_values,
-            past_key_values=past_key_values,
+            past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
         )
-    def tensor_parallel(self, tp_size):
-        """
-        Apply the model's tensor parallelization plan.
-        Currently only supports linear layers.
-        """
-        tp_plan = self._tp_plan
-        self._tp_size = tp_size
 
-        def _tensor_parallel(module: nn.Module, prefix: str = ""):
-            for child_name, child_module in module.named_children():
-                qual_name = maybe_prefix(prefix, child_name)
-                # print(qual_name)
-                for pattern, style in tp_plan.items():
-                    if re.match(pattern, qual_name) and isinstance(
-                            child_module, nn.Linear):
-                        new_module = replace_linear_class(
-                            child_module, style, None, self.config)
-                        dtype = child_module.weight.dtype
-                        new_module.weight_loader(new_module.weight, child_module.weight)
-                        new_module.weight.data = new_module.weight.data.to(dtype)
-                        setattr(module, child_name, new_module)
-                        break
-                    else:
-                        _tensor_parallel(child_module, prefix=qual_name)
-                if '.attention' in qual_name and len(qual_name.split('.'))==3:
-                    child_module.tp_size = tp_size
-            self.h2e.sp_size = tp_size
-                # if qual_name == "transformer.ff_out":
-                #     new_module = ColumnParallelLinear(child_module.in_features, child_module.out_features, False, True, return_bias=False)
-                #     new_module.weight_loader(new_module.weight, child_module.weight)
-                #     setattr(module, child_name, new_module)
-                    
-        _tensor_parallel(self.model)
+    def prepare_inputs_for_generation(
+        self,
+        input_ids,
+        past_key_values=None,
+        attention_mask=None,
+        inputs_embeds=None,
+        token_type_ids=None,
+        **kwargs,
+    ):
+        if past_key_values is not None:
+            if isinstance(past_key_values, Cache):
+                cache_length = past_key_values.get_seq_length()
+                past_length = past_key_values.seen_tokens
+                max_cache_length = (
+                    past_key_values.get_max_length()
+                    if hasattr(past_key_values, "get_max_length")
+                    else past_key_values.get_max_cache_shape()
+                )
+            else:
+                cache_length = past_length = past_key_values[0][0].shape[2]
+                max_cache_length = None
+
+            # Keep only the unprocessed tokens:
+            # 1 - If the length of the attention_mask exceeds the length of input_ids, then we are in a setting where
+            # some of the inputs are exclusivelly passed as part of the cache (e.g. when passing input_embeds as input)
+            if (
+                attention_mask is not None
+                and attention_mask.shape[1] > input_ids.shape[1]
+            ):
+                input_ids = input_ids[:, -(attention_mask.shape[1] - past_length) :]
+            # 2 - If the past_length is smaller than input_ids', then input_ids holds all input tokens. We can discard
+            # input_ids based on the past_length.
+            elif past_length < input_ids.shape[1]:
+                input_ids = input_ids[:, past_length:]
+            # 3 - Otherwise (past_length >= input_ids.shape[1]), let's assume input_ids only has unprocessed tokens.
+
+            # If we are about to go beyond the maximum cache length, we need to crop the input attention mask.
+            if (
+                max_cache_length is not None
+                and attention_mask is not None
+                and cache_length + input_ids.shape[1] > max_cache_length
+            ):
+                attention_mask = attention_mask[:, -max_cache_length:]
+
+        position_ids = kwargs.get("position_ids", None)
+        if attention_mask is not None and position_ids is None:
+            # create position_ids on the fly for batch generation
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            if past_key_values:
+                position_ids = position_ids[:, -input_ids.shape[1] :]
+
+        # if `inputs_embeds` are passed, we only want to use them in the 1st generation step
+        if inputs_embeds is not None and past_key_values is None:
+            model_inputs = {"inputs_embeds": inputs_embeds}
+        else:
+            model_inputs = {"input_ids": input_ids}
+
+        model_inputs.update(
+            {
+                "position_ids": position_ids,
+                "past_key_values": past_key_values,
+                "use_cache": kwargs.get("use_cache"),
+                "attention_mask": attention_mask,
+            }
+        )
+        return model_inputs
+
+    @staticmethod
+    def _reorder_cache(past_key_values, beam_idx):
+        reordered_past = ()
+        for layer_past in past_key_values:
+            reordered_past += (
+                tuple(
+                    past_state.index_select(0, beam_idx.to(past_state.device))
+                    for past_state in layer_past
+                ),
+            )
+        return reordered_past
+
+    @staticmethod
+    def _top_k_logits(logits, k):
+        if k is None or k <= 0:
+            return logits
+        else:
+            values, _ = torch.topk(logits, k)
+            min_values = values[..., -1, None]
+            return torch.where(
+                logits < min_values, torch.full_like(logits, float("-inf")), logits
+            )
+
+    @staticmethod
+    def _top_p_logits(logits, p):
+        if p is None or p >= 1.0:
+            return logits
+        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+        cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+        sorted_mask = cumulative_probs > p
+        sorted_mask[..., 1:] = sorted_mask[..., :-1].clone()
+        sorted_mask[..., 0] = False
+        mask_indices = torch.scatter(
+            torch.full_like(logits, False, dtype=torch.bool),
+            -1,
+            sorted_indices,
+            sorted_mask,
+        )
+        return logits.masked_fill(mask_indices, float("-inf"))
+
+    def _sample_with_temperature_topk_topp(
+        self, logits, temperature=1.0, top_k=0, top_p=1.0, do_sample=True
+    ):
+        orig_shape = logits.shape[:-1]
+        vocab_size = logits.shape[-1]
+        logits = logits.reshape(-1, vocab_size)
+        if temperature > 0 and temperature != 1.0:
+            logits = logits / temperature
+        logits = self._top_k_logits(logits, top_k)
+        logits = self._top_p_logits(logits, top_p)
+        probs = F.softmax(logits, dim=-1)
+        if do_sample:
+            token = torch.multinomial(probs, num_samples=1)
+        else:
+            token = torch.argmax(probs, -1, keepdim=True)
+        token_prob = torch.gather(probs, -1, token)
+        return token.view(*orig_shape), token_prob.view(*orig_shape)
+
+    @staticmethod
+    def _get_num_transfer_tokens(block_length, steps):
+        if steps == 0:
+            return torch.tensor([], dtype=torch.int64)
+        base = block_length // steps
+        remainder = block_length % steps
+        num_transfer_tokens = torch.full((steps,), base, dtype=torch.int64)
+        num_transfer_tokens[:remainder] += 1
+        return num_transfer_tokens
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: Optional[torch.Tensor] = None,
+        temperature: float = 0.0,
+        block_length: int = 32,
+        steps: int = 32,
+        gen_length: int = 2048,
+        top_p: Optional[int] = None,
+        top_k: Optional[int] = None,
+        eos_early_stop: bool = False,
+        minimal_topk: int = 1,
+        threshold: float = 0.95,
+        eos_id: int = 156892,
+        mask_id: int = 156895,
+        max_length=None,
+        attention_mask=None,
+        stopping_criteria=None,
+        pad_token_id=None,
+        use_cache=None,
+        do_sample=None,
+    ):
+        r"""
+        Generates tokens using a block-wise, iterative refinement strategy.
+
+        This method operates differently from standard autoregressive generation. It first creates a template of the
+        full desired length, filled with a special `mask_id`. It then processes this template in segments (`blocks`)
+        and iteratively "denoises" or "refines" the `mask_id` tokens into actual tokens over a series of `steps` for
+        each block. A custom block-diagonal causal attention mask ensures that generation within a block can attend to
+        all previous blocks but not future ones.
+
+        <Tip warning={true}>
+
+        This is a specialized generation method. The quality and speed of the output are highly dependent on the interplay
+        between `block_length`, `steps`, and `threshold`. It aims to achieve faster generation through parallel
+        decoding within blocks, which is a departure from the token-by-token generation of standard `.generate()` methods.
+
+        </Tip>
+
+        Parameters:
+            inputs (`torch.Tensor`):
+                The token sequence used as a prompt for the generation.
+            temperature (`float`, *optional*, defaults to 0.0):
+                The value used to module the next token probabilities. A value of 0.0 corresponds to greedy decoding.
+            block_length (`int`, *optional*, defaults to 32):
+                The size of each generation block. The model generates text in parallel within these blocks. This is a
+                key parameter for controlling the granularity of the generation process.
+            steps (`int`, *optional*, defaults to 32):
+                The number of iterative refinement (or "denoising") steps to perform for each block. Within each block,
+                the model will try to replace `mask_id` tokens with real tokens for this many iterations.
+            gen_length (`int`, *optional*, defaults to 2048):
+                The maximum number of tokens to generate, excluding the prompt.
+            top_p (`float`, *optional*):
+                If set to a float value between 0 and 1, only the most probable tokens with probabilities that add up to
+                `top_p` or higher are kept for generation (nucleus sampling).
+            top_k (`int`, *optional*):
+                The number of highest probability vocabulary tokens to keep for top-k-filtering.
+            eos_early_stop (`bool`, *optional*, defaults to `False`):
+                If `True`, generation will stop as soon as a valid End-Of-Sequence token is generated and confirmed,
+                even if `gen_length` has not been reached.
+            minimal_topk (`int`, *optional*, defaults to 1):
+                A parameter used to dynamically adjust the number of refinement `steps`. The effective number of steps
+                is capped at `gen_length // minimal_topk`.
+            threshold (`float`, *optional*, defaults to 0.95):
+                The confidence probability threshold for accepting a sampled token. During each refinement step, a
+                sampled token is only kept if its probability is above this threshold. If not enough tokens meet the
+                threshold, the ones with the highest confidence are chosen.
+            eos_id (`int`, *optional*, defaults to 156892):
+                The token ID for the end-of-sequence token. Used for `eos_early_stop`.
+            mask_id (`int`, *optional*, defaults to 156895):
+                The token ID used as a placeholder for tokens that are yet to be generated. This is central to the
+                iterative refinement algorithm.
+
+        Return:
+            `torch.Tensor`: A string containing the generated token IDs, starting
+            after the prompt and stopping at the first `eos_id` or `gen_length`.
+        """
+        steps = min(steps, gen_length // minimal_topk)
+        input_ids = input_ids.to(self.device)
+
+        prompt_length = input_ids.shape[1]
+        num_blocks = (prompt_length + gen_length + block_length - 1) // block_length
+        total_length = num_blocks * block_length
+
+        block_mask = torch.tril(torch.ones(num_blocks, num_blocks, device=self.device))
+        block_diffusion_attention_mask = (
+            (
+                block_mask.repeat_interleave(block_length, dim=0)
+                .repeat_interleave(block_length, dim=1)
+                .unsqueeze(0)
+                .unsqueeze(0)
+            )
+            .log()
+            .to(torch.bfloat16)
+        )
+
+        position_ids = torch.arange(total_length, device=self.device).unsqueeze(0)
+        x = torch.full((1, total_length), mask_id, dtype=torch.long, device=self.device)
+        x[:, :prompt_length] = input_ids.clone()
+
+        prefill_blocks = prompt_length // block_length
+
+        denoising_steps_per_block = steps
+        num_transfer_tokens_schedule = self._get_num_transfer_tokens(
+            block_length, denoising_steps_per_block
+        )
+        stats = []
+        for num_block in range(prefill_blocks, num_blocks):
+            current_window_end = (num_block + 1) * block_length
+            cur_x = x[:, :current_window_end]
+            cur_attn_mask = block_diffusion_attention_mask[
+                :, :, :current_window_end, :current_window_end
+            ]
+            cur_position_ids = position_ids[:, :current_window_end]
+
+            for step in range(denoising_steps_per_block):
+                active_block_mask = cur_x[:, -block_length:] == mask_id
+                active_tokens = active_block_mask.sum().item()
+                if not active_tokens:
+                    break
+                step_start_time = time.perf_counter()
+
+                refresh_experts = (num_block == prefill_blocks) or (self.predictive_offload_enabled and step % self.jump_steps == 0)
+                logits = self.forward(
+                    cur_x,
+                    attention_mask=cur_attn_mask,
+                    position_ids=cur_position_ids,
+                    refresh_experts=refresh_experts,
+                ).logits
+
+                active_logits = logits[:, -block_length:, :]
+                x0, x0_p = self._sample_with_temperature_topk_topp(
+                    active_logits, temperature=temperature, top_k=top_k, top_p=top_p, do_sample=do_sample
+                )
+
+                num_to_transfer = num_transfer_tokens_schedule[step].item()
+                transfer_index = torch.zeros_like(x0, dtype=torch.bool)
+
+                confidence = torch.where(active_block_mask, x0_p, -torch.inf)
+                high_conf_mask = confidence[0] > threshold
+                num_high_confidence = high_conf_mask.sum().item()
+
+                if num_high_confidence >= num_to_transfer:
+                    transfer_index[0] = high_conf_mask
+                else:
+                    _, idx = torch.topk(
+                        confidence[0],
+                        k=min(num_to_transfer, active_tokens),
+                    )
+                    transfer_index[0, idx] = True
+
+                if transfer_index.any():
+                    cur_x[:, -block_length:][transfer_index] = x0[transfer_index]
+
+                if self.collect_stats:
+                    stats.append({
+                        "block": num_block,
+                        "step": step,
+                        "elapsed_ms": (time.perf_counter() - step_start_time) * 1000.0,
+                        "active_tokens": active_tokens,
+                        "transferred_tokens": transfer_index.sum().item(),
+                        "offload_stats": self.get_offload_stats(),
+                        "offload_stats_by_layer": self.get_offload_stats_by_layer(),
+                    })
+                    for _, moe_block in self.moe_layers:
+                        moe_block.reset_stats()
+
+                if eos_early_stop and (x0[transfer_index] == eos_id).any():
+                    eos_pos_in_x = (cur_x[0] == eos_id).nonzero(as_tuple=True)
+                    if len(eos_pos_in_x[0]) > 0:
+                        eos_pos = eos_pos_in_x[0][0].item()
+                        if (cur_x[0, prompt_length:eos_pos] != mask_id).all():
+                            final_x = x[:, :total_length][:, : eos_pos + 1][:, input_ids.shape[1]:]
+                            return final_x, stats
+
+            x[:, :current_window_end] = cur_x
+            if (
+                eos_id is not None
+                and (x[0, prompt_length:current_window_end] == eos_id).any()
+            ):
+                break
+
+        generated_answer = x[:, : prompt_length + gen_length]
+
+        mask_positions = (generated_answer[0][input_ids.shape[1] :] == eos_id).nonzero(
+            as_tuple=True
+        )[0]
+        if len(mask_positions) > 0:
+            first_mask_position = mask_positions[0].item()
+        else:
+            first_mask_position = gen_length
+        return generated_answer[
+            :, input_ids.shape[1] : input_ids.shape[1] + first_mask_position + 1
+        ], stats

@@ -16,6 +16,4 @@ from .decoding.parallel_strategy import ThresholdParallelDecoder,CreditThreshold
 from .decoding.generate_uniform import DiffusionLLM, BlockWiseDiffusionLLM, VicinityCacheDiffusionLLM, BlockWiseDiffusionLLMWithSP, BlockDiffusionLLMAttnmask, BlockDiffusionLLM
 from .decoding.generate_uniform import IterSmoothDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM
 
-from .decoding.serving import DiffusionLLMServing, SamplingParams
-
 from .decoding.utils import BlockIteratorFactory, KVCacheFactory

@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Local environments and package caches
+.venv/
+.pip-cache/
+venv/
+
+# Model weights and generated artifacts
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.tar.gz
+gemma_output/
+output/
+outputs/
+new_output/
+runs/
+
+# Evaluation artifacts
+rank_*.jsonl
+samples_*.jsonl
+tide_metrics.json
+*_summary.csv
+*_summary.json
+*.log
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
